@@ -32,6 +32,18 @@ class WorkflowTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             record_decision(Path("unused.sqlite3"), run_workflow("hello"), "sent")
 
+    def test_refund_request_uses_published_policy_without_promising_refund(self):
+        state = run_workflow("Please cancel my booking and give me a refund.")
+        self.assertEqual(state.category, "billing")
+        self.assertIn("24 hours", state.policy)
+        self.assertIn("Staff verify", state.draft)
+
+    def test_unsafe_bike_is_escalated_with_repair_policy(self):
+        state = run_workflow("The brakes on my rental bike feel unsafe.")
+        self.assertEqual(state.category, "repair")
+        self.assertEqual(state.priority, "high")
+        self.assertIn("Stop riding", state.draft)
+
 
 if __name__ == "__main__":
     unittest.main()

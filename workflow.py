@@ -6,11 +6,19 @@ import hashlib
 import json
 import re
 import sqlite3
-import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.request import Request, urlopen
+from urllib.error import HTTPError, URLError
+
+POLICIES = {
+    "booking": ("Bookings", "A booking can be changed up to 24 hours before pickup, subject to availability. Staff must confirm changes."),
+    "billing": ("Payments and cancellations", "Cancellations at least 24 hours before pickup are eligible for a refund. Staff verify payment and timing before confirming."),
+    "repair": ("Faulty bikes", "Stop riding a bike that feels unsafe. Contact the shop so staff can arrange an inspection or replacement, subject to availability."),
+    "account": ("Account access", "Never share a password or verification code. Staff can guide customers through the account recovery process."),
+    "general": ("General enquiries", "A team member should review enquiries that do not match a published policy."),
+}
 
 
 @dataclass
@@ -19,6 +27,8 @@ class WorkflowState:
     category: str = "general"
     priority: str = "normal"
     flags: list[str] = field(default_factory=list)
+    policy_title: str = ""
+    policy: str = ""
     summary: str = ""
     draft: str = ""
     steps: list[dict[str, str]] = field(default_factory=list)
@@ -31,9 +41,10 @@ def _record(state: WorkflowState, name: str, result: str) -> None:
 def classify(state: WorkflowState) -> WorkflowState:
     text = state.request.lower()
     categories = {
-        "billing": ("invoice", "charged", "payment", "refund", "billing"),
+        "billing": ("invoice", "charged", "payment", "refund", "billing", "cancel"),
+        "repair": ("brake", "puncture", "broken", "repair", "unsafe", "flat tyre"),
+        "booking": ("booking", "booked", "reservation", "pickup", "reschedule"),
         "account": ("login", "log in", "password", "account", "sign in"),
-        "technical": ("error", "broken", "crash", "bug", "not working"),
     }
     state.category = next((name for name, words in categories.items() if any(word in text for word in words)), "general")
     _record(state, "classify", state.category)
@@ -42,15 +53,30 @@ def classify(state: WorkflowState) -> WorkflowState:
 
 def apply_rules(state: WorkflowState) -> WorkflowState:
     text = state.request.lower()
-    urgent = ("urgent", "outage", "down", "cannot access", "can't access")
+    urgent = ("urgent", "unsafe", "brake", "accident", "outage", "cannot access", "can't access")
     sensitive = ("password is", "credit card", "social security", "ssn", "api key")
-    state.priority = "high" if any(word in text for word in urgent) else "normal"
+    state.priority = "high" if any(word in text for word in urgent) or re.search(r"\bdown\b", text) else "normal"
     if any(word in text for word in sensitive):
         state.flags.append("possible_sensitive_information")
     if "legal" in text or "lawyer" in text:
         state.flags.append("human_review_required")
     _record(state, "deterministic_rules", f"priority={state.priority}; flags={','.join(state.flags) or 'none'}")
     return state
+
+
+def find_policy(state: WorkflowState) -> WorkflowState:
+    state.policy_title, state.policy = POLICIES[state.category]
+    _record(state, "policy_lookup", f"{state.policy_title}: {state.policy}")
+    return state
+
+
+def available_models() -> list[str]:
+    try:
+        with urlopen("http://127.0.0.1:11434/api/tags", timeout=5) as response:
+            data = json.loads(response.read())
+        return [model["name"] for model in data.get("models", []) if model.get("name")]
+    except (URLError, TimeoutError, ValueError, KeyError) as exc:
+        raise RuntimeError("Cannot reach Ollama. Open the Ollama app (or run 'ollama serve'), then refresh models.") from exc
 
 
 def summarize(state: WorkflowState, use_ollama: bool = False, model: str = "qwen2.5:3b") -> WorkflowState:
@@ -61,8 +87,19 @@ def summarize(state: WorkflowState, use_ollama: bool = False, model: str = "qwen
             "prompt": "Summarize this customer request in one neutral sentence. Do not invent details:\n" + state.request[:4000],
         }).encode()
         request = Request("http://127.0.0.1:11434/api/generate", data=payload, headers={"Content-Type": "application/json"})
-        with urlopen(request, timeout=60) as response:
-            state.summary = json.loads(response.read())["response"].strip()[:500]
+        try:
+            with urlopen(request, timeout=300) as response:
+                state.summary = json.loads(response.read())["response"].strip()[:500]
+            if not state.summary:
+                raise RuntimeError("Ollama returned an empty summary. Try another installed model.")
+        except HTTPError as exc:
+            try:
+                message = json.loads(exc.read()).get("error", str(exc))
+            except (ValueError, UnicodeDecodeError):
+                message = str(exc)
+            raise RuntimeError(f"Ollama: {message}. Check the selected model with 'ollama list'.") from exc
+        except (URLError, TimeoutError) as exc:
+            raise RuntimeError("Ollama could not respond. Open Ollama and check the selected model.") from exc
     else:
         state.summary = re.sub(r"\s+", " ", state.request).strip()[:240]
     _record(state, "summarize", state.summary)
@@ -75,10 +112,10 @@ def draft_reply(state: WorkflowState) -> WorkflowState:
     elif "human_review_required" in state.flags:
         next_step = "A specialist will review your request and follow up with you."
     else:
-        next_step = "We have received your request and will follow up with the appropriate team."
+        next_step = state.policy
     state.draft = (
         f"Hello,\n\nThank you for contacting us about your {state.category} request. "
-        f"{next_step}\n\nKind regards,\nSupport"
+        f"{next_step}\n\nKind regards,\nHarbour Cycles team"
     )
     _record(state, "draft_reply", "draft prepared; awaiting human approval")
     return state
@@ -90,6 +127,7 @@ def run_workflow(text: str, use_ollama: bool = False, model: str = "qwen2.5:3b")
     state = WorkflowState(request=text[:4000])
     classify(state)
     apply_rules(state)
+    find_policy(state)
     summarize(state, use_ollama, model)
     draft_reply(state)
     return state
